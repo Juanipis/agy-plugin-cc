@@ -1,6 +1,6 @@
 ---
 description: Run a Agy code review against local git state
-argument-hint: '[--wait|--background] [--base <ref>] [--scope auto|working-tree|branch]'
+argument-hint: '[--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [--model <model|auto>] [--effort <low|medium|high|xhigh|max>]'
 disable-model-invocation: true
 allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git:*), AskUserQuestion
 ---
@@ -37,6 +37,7 @@ Argument handling:
 - Do not add extra review instructions or rewrite the user's intent.
 - The companion script parses `--wait` and `--background`, but Claude Code's `Bash(..., run_in_background: true)` is what actually detaches the run.
 - `/agy:review` is native-review only. It does not support staged-only review, unstaged-only review, or extra focus text.
+- Model selection defaults to quota-aware Gemini auto-selection (`--model auto`) based on `agy usage` and `agy models`. Pass `--model <id>` or `--effort <low|medium|high|xhigh|max>` to override.
 - If the user needs custom review instructions or more adversarial framing, they should use `/agy:adversarial-review`.
 
 Foreground flow:

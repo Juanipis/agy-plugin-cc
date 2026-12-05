@@ -14,8 +14,9 @@ When the helper returns Agy output:
 - Preserve output sections when the prompt asked for them, such as observed facts, inferences, open questions, touched files, or next steps.
 - If there are no findings, say that explicitly and keep the residual-risk note brief.
 - If Agy made edits, say so explicitly and list the touched files when the helper provides them.
-- For `agy:agy-rescue`, do not turn a failed or incomplete Agy run into a Claude-side implementation attempt. Report the failure and stop.
-- For `agy:agy-rescue`, if Agy was never successfully invoked, do not generate a substitute answer at all.
+- **Quota Exhausted Handoff (`# Agy Quota Exhausted — Claude Code Takeover`)**: If the helper reports that Agy stopped due to quota exhaustion and provides Agy's conversation transcript (and/or `Full transcript JSONL` path), do **not** drop the task. Briefly note that Agy hit its quota limit (with reset time if given) and seamlessly continue the requested work directly in Claude Code from where Agy left off, without redoing edits Agy already completed. (For read-only reviews, still obey the review-only rule: perform the review yourself in Claude Code without editing files.)
+- For other `agy:agy-rescue` failures (non-quota errors or missing setup), do not turn a failed or incomplete Agy run into a Claude-side implementation attempt. Report the failure and stop.
+- For `agy:agy-rescue`, if Agy was never successfully invoked (and no quota handoff was returned), do not generate a substitute answer at all.
 - CRITICAL: After presenting review findings, STOP. Do not make any code changes. Do not fix any issues. You MUST explicitly ask the user which issues, if any, they want fixed before touching a single file. Auto-applying fixes from a review is strictly forbidden, even if the fix is obvious.
 - If the helper reports malformed output or a failed Agy run, include the most actionable stderr lines and stop there instead of guessing.
 - If the helper reports that setup or authentication is required, direct the user to `/agy:setup` and do not improvise alternate auth flows.

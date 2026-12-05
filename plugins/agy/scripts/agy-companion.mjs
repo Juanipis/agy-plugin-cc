@@ -13,13 +13,20 @@ import {
     findLatestTaskThread,
     getAgyAuthStatus,
     getAgyAvailability,
+    getAgyModels,
+    getAgyUsage,
     getSessionRuntimeStatus,
     importExternalAgentSession,
     interruptAppServerTurn,
+    normalizeEffort,
     parseStructuredOutput,
+    readAgyConversationTranscript,
+    readLatestConversationId,
     readOutputSchema,
+    resolveExecutionModel,
     runAppServerReview,
-    runAppServerTurn
+    runAppServerTurn,
+    selectRecommendedModel
   } from "./lib/agy.mjs";
 import { resolveClaudeSessionPath } from "./lib/claude-session-transfer.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
@@ -59,9 +66,12 @@ import {
   renderStoredJobResult,
   renderCancelReport,
   renderJobStatusReport,
+  renderQuotaHandoffReport,
   renderSetupReport,
   renderStatusReport,
-  renderTaskResult
+  renderTakeoverReport,
+  renderTaskResult,
+  renderUsageReport
 } from "./lib/render.mjs";
 
 const ROOT_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -76,10 +86,12 @@ function printUsage() {
     [
       "Usage:",
       "  node scripts/agy-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--json]",
-      "  node scripts/agy-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>]",
-      "  node scripts/agy-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [focus text]",
-      "  node scripts/agy-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model>] [prompt]",
+      "  node scripts/agy-companion.mjs usage [--json]",
+      "  node scripts/agy-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model|auto>] [--effort <low|medium|high|xhigh|max>]",
+      "  node scripts/agy-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model|auto>] [--effort <low|medium|high|xhigh|max>] [focus text]",
+      "  node scripts/agy-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model|auto>] [--effort <low|medium|high|xhigh|max>] [prompt]",
       "  node scripts/agy-companion.mjs transfer [--source <claude-jsonl>] [--json]",
+      "  node scripts/agy-companion.mjs takeover [conversation-id|job-id] [--full] [--json]",
       "  node scripts/agy-companion.mjs status [job-id] [--all] [--json]",
       "  node scripts/agy-companion.mjs result [job-id] [--json]",
       "  node scripts/agy-companion.mjs cancel [job-id] [--json]"
@@ -188,17 +200,58 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     nextSteps.push("Optional: run `/agy:setup --enable-review-gate` to require a fresh review before stop.");
   }
 
+  const modelsResult = agyStatus.available && authStatus.loggedIn ? getAgyModels(cwd) : null;
+  const geminiModelsCount = modelsResult?.ok
+    ? modelsResult.models.filter((model) => model.family === "gemini").length
+    : null;
+
   return {
     ready: nodeStatus.available && agyStatus.available && authStatus.loggedIn,
     node: nodeStatus,
     npm: npmStatus,
     agy: agyStatus,
     auth: authStatus,
+    usage: authStatus.usage ?? null,
+    geminiModelsCount,
     sessionRuntime: getSessionRuntimeStatus(process.env, workspaceRoot),
     reviewGateEnabled: Boolean(config.stopReviewGate),
     actionsTaken,
     nextSteps
   };
+}
+
+async function handleUsage(argv) {
+  const { options } = parseCommandInput(argv, {
+    valueOptions: ["cwd"],
+    booleanOptions: ["json"]
+  });
+
+  const cwd = resolveCommandCwd(options);
+  ensureAgyAvailable(cwd);
+
+  const usageResult = getAgyUsage(cwd);
+  const modelsResult = getAgyModels(cwd);
+  const models = modelsResult.ok ? modelsResult.models : [];
+  const usage = usageResult.ok ? usageResult.usage : null;
+
+  const recommendations = {
+    review: selectRecommendedModel({ models, usage, taskKind: "review" }),
+    "adversarial-review": selectRecommendedModel({ models, usage, taskKind: "adversarial-review" }),
+    task: selectRecommendedModel({ models, usage, taskKind: "task" }),
+    "stop-gate": selectRecommendedModel({ models, usage, taskKind: "stop-gate" })
+  };
+
+  const payload = {
+    usageOk: usageResult.ok,
+    usageError: usageResult.error,
+    usage,
+    modelsOk: modelsResult.ok,
+    modelsError: modelsResult.error,
+    models,
+    recommendations
+  };
+
+  outputCommandResult(payload, renderUsageReport(payload), options.json);
 }
 
 async function handleSetup(argv) {
@@ -344,6 +397,50 @@ async function resolveLatestTrackedTaskThread(cwd, options = {}) {
   return findLatestTaskThread(workspaceRoot);
 }
 
+function buildQuotaExhaustedExecution({
+  cwd,
+  threadId = null,
+  reason,
+  phase,
+  jobTitle,
+  jobClass,
+  targetLabel = null,
+  write = false
+}) {
+  const workspaceRoot = resolveWorkspaceRoot(cwd);
+  const resolvedThreadId = threadId || readLatestConversationId(workspaceRoot) || null;
+  const transcript = resolvedThreadId ? readAgyConversationTranscript(resolvedThreadId) : null;
+  const handoff = {
+    reason,
+    phase,
+    transcript
+  };
+  const rendered = renderQuotaHandoffReport(handoff);
+  const payload = {
+    status: "quota-exhausted",
+    quotaExhausted: true,
+    reason,
+    phase,
+    threadId: resolvedThreadId,
+    transcriptPath: transcript?.transcriptPath ?? null,
+    touchedFiles: transcript?.touchedFiles ?? [],
+    transcript,
+    rawOutput: rendered
+  };
+  return {
+    exitStatus: 2,
+    threadId: resolvedThreadId,
+    turnId: null,
+    payload,
+    rendered,
+    summary: `Quota exhausted — handoff ready for Claude Code (${resolvedThreadId || "no prior thread"})`,
+    jobTitle,
+    jobClass,
+    ...(targetLabel ? { targetLabel } : {}),
+    ...(jobClass === "task" ? { write: Boolean(write) } : {})
+  };
+}
+
 async function executeReviewRun(request) {
   ensureAgyAvailable(request.cwd);
   ensureGitRepository(request.cwd);
@@ -354,22 +451,70 @@ async function executeReviewRun(request) {
   });
   const focusText = request.focusText?.trim() ?? "";
   const reviewName = request.reviewName ?? "Review";
+  // Validate native review request before paying the ~2-4s `agy usage`/`models` lookup.
+  const reviewTarget = reviewName === "Review" ? validateNativeReviewRequest(target, focusText) : null;
+
+  const taskKind = reviewName === "Adversarial Review" ? "adversarial-review" : "review";
+  const modelSelection = resolveExecutionModel(request.cwd, {
+    requestedModel: request.model,
+    taskKind,
+    effort: request.effort
+  });
+  if (modelSelection.exhausted) {
+    return buildQuotaExhaustedExecution({
+      cwd: request.cwd,
+      reason: modelSelection.exhaustedMessage,
+      phase: `pre-flight check before Agy ${reviewName}`,
+      jobTitle: `Agy ${reviewName}`,
+      jobClass: "review",
+      targetLabel: target.label
+    });
+  }
+  if (request.onProgress && modelSelection.model) {
+    request.onProgress({
+      message: `Model: ${modelSelection.model} (${modelSelection.reason})`,
+      phase: "starting"
+    });
+  }
+  if (request.onProgress && modelSelection.quotaWarning) {
+    request.onProgress({
+      message: `Warning: ${modelSelection.quotaWarning}`,
+      phase: "starting"
+    });
+  }
+
   if (reviewName === "Review") {
-    const reviewTarget = validateNativeReviewRequest(target, focusText);
-    // Agy has no built-in reviewer that self-collects the diff, and read-only
-    // sandbox runs cannot shell out to git, so always embed the full diff.
+    // Embed the full diff so Agy has immediate context; it can still read
+    // additional repository files via --add-dir in read-only sandbox mode.
     const context = collectReviewContext(request.cwd, target, { includeDiff: true });
     const result = await runAppServerReview(context.repoRoot, {
       target: reviewTarget,
       content: context.content,
-      model: request.model,
+      model: modelSelection.model,
+      effort: request.effort,
       onProgress: request.onProgress
     });
+    if (result.quotaExhausted) {
+      return buildQuotaExhaustedExecution({
+        cwd: context.repoRoot,
+        threadId: result.threadId,
+        reason: result.error?.message || "Agy hit a quota limit during review.",
+        phase: `Agy ${reviewName}`,
+        jobTitle: `Agy ${reviewName}`,
+        jobClass: "review",
+        targetLabel: target.label
+      });
+    }
     const payload = {
       review: reviewName,
       target,
       threadId: result.threadId,
       sourceThreadId: result.sourceThreadId,
+      model: modelSelection.model,
+      modelReason: modelSelection.reason,
+      quotaWarning: modelSelection.quotaWarning,
+      durationSeconds: result.durationSeconds,
+      usage: result.usage,
       agy: {
         status: result.status,
         stderr: result.stderr,
@@ -383,7 +528,16 @@ async function executeReviewRun(request) {
         stdout: result.reviewText,
         stderr: result.stderr
       },
-      { reviewLabel: reviewName, targetLabel: target.label, reasoningSummary: result.reasoningSummary }
+      {
+        reviewLabel: reviewName,
+        targetLabel: target.label,
+        model: modelSelection.model,
+        modelReason: modelSelection.reason,
+        quotaWarning: modelSelection.quotaWarning,
+        durationSeconds: result.durationSeconds,
+        usage: result.usage,
+        reasoningSummary: result.reasoningSummary
+      }
     );
 
     return {
@@ -403,19 +557,39 @@ async function executeReviewRun(request) {
   const prompt = buildAdversarialReviewPrompt(context, focusText);
   const result = await runAppServerTurn(context.repoRoot, {
     prompt,
-    model: request.model,
+    model: modelSelection.model,
+    effort: request.effort,
     sandbox: "read-only",
     outputSchema: readOutputSchema(REVIEW_SCHEMA),
+    outputSchemaPath: fs.existsSync(REVIEW_SCHEMA) ? REVIEW_SCHEMA : null,
     onProgress: request.onProgress
   });
-  const parsed = parseStructuredOutput(result.finalMessage, {
-    status: result.status,
-    failureMessage: result.error?.message ?? result.stderr
-  });
+  if (result.quotaExhausted) {
+    return buildQuotaExhaustedExecution({
+      cwd: context.repoRoot,
+      threadId: result.threadId,
+      reason: result.error?.message || "Agy hit a quota limit during adversarial review.",
+      phase: `Agy ${reviewName}`,
+      jobTitle: `Agy ${reviewName}`,
+      jobClass: "review",
+      targetLabel: context.target.label
+    });
+  }
+  const parsed = result.structuredOutput
+    ? { parsed: result.structuredOutput, rawOutput: result.finalMessage, parseError: null }
+    : parseStructuredOutput(result.finalMessage, {
+        status: result.status,
+        failureMessage: result.error?.message ?? result.stderr
+      });
   const payload = {
     review: reviewName,
     target,
     threadId: result.threadId,
+    model: modelSelection.model,
+    modelReason: modelSelection.reason,
+    quotaWarning: modelSelection.quotaWarning,
+    durationSeconds: result.durationSeconds,
+    usage: result.usage,
     context: {
       repoRoot: context.repoRoot,
       branch: context.branch,
@@ -441,6 +615,11 @@ async function executeReviewRun(request) {
     rendered: renderReviewResult(parsed, {
       reviewLabel: reviewName,
       targetLabel: context.target.label,
+      model: modelSelection.model,
+      modelReason: modelSelection.reason,
+      quotaWarning: modelSelection.quotaWarning,
+      durationSeconds: result.durationSeconds,
+      usage: result.usage,
       reasoningSummary: result.reasoningSummary
     }),
     summary: parsed.parsed?.summary ?? parsed.parseError ?? firstMeaningfulLine(result.finalMessage, `${reviewName} finished.`),
@@ -475,16 +654,73 @@ async function executeTaskRun(request) {
     throw new Error("Provide a prompt, a prompt file, piped stdin, or use --resume-last.");
   }
 
+  const isStopGate = !request.resumeLast && String(request.prompt ?? "").includes(STOP_REVIEW_TASK_MARKER);
+  const explicitModel = request.model && String(request.model).trim().toLowerCase() !== "auto" ? request.model : null;
+  // Preserve the existing conversation's model when resuming unless the user explicitly overrides it.
+  const modelSelection =
+    resumeThreadId && !explicitModel
+      ? {
+          model: null,
+          label: null,
+          autoSelected: false,
+          reason: "resuming existing conversation",
+          quotaWarning: null,
+          exhausted: false,
+          exhaustedMessage: null,
+          geminiQuota: null
+        }
+      : resolveExecutionModel(workspaceRoot, {
+          requestedModel: request.model,
+          taskKind: isStopGate ? "stop-gate" : "task",
+          effort: request.effort
+        });
+  if (modelSelection.exhausted) {
+    return buildQuotaExhaustedExecution({
+      cwd: workspaceRoot,
+      threadId: resumeThreadId,
+      reason: modelSelection.exhaustedMessage,
+      phase: `pre-flight check before ${taskMetadata.title}`,
+      jobTitle: taskMetadata.title,
+      jobClass: "task",
+      write: Boolean(request.write)
+    });
+  }
+  if (request.onProgress && modelSelection.model) {
+    request.onProgress({
+      message: `Model: ${modelSelection.model} (${modelSelection.reason})`,
+      phase: "starting"
+    });
+  }
+  if (request.onProgress && modelSelection.quotaWarning) {
+    request.onProgress({
+      message: `Warning: ${modelSelection.quotaWarning}`,
+      phase: "starting"
+    });
+  }
+
   const result = await runAppServerTurn(workspaceRoot, {
     resumeThreadId,
     prompt: request.prompt,
     defaultPrompt: resumeThreadId ? DEFAULT_CONTINUE_PROMPT : "",
-    model: request.model,
+    model: modelSelection.model,
+    effort: request.effort,
     sandbox: request.write ? "workspace-write" : "read-only",
     onProgress: request.onProgress,
     persistThread: true,
     threadName: resumeThreadId ? null : buildPersistentTaskThreadName(request.prompt || DEFAULT_CONTINUE_PROMPT)
   });
+
+  if (result.quotaExhausted) {
+    return buildQuotaExhaustedExecution({
+      cwd: workspaceRoot,
+      threadId: result.threadId || resumeThreadId,
+      reason: result.error?.message || "Agy hit a quota limit during task execution.",
+      phase: taskMetadata.title,
+      jobTitle: taskMetadata.title,
+      jobClass: "task",
+      write: Boolean(request.write)
+    });
+  }
 
   const rawOutput = typeof result.finalMessage === "string" ? result.finalMessage : "";
   const failureMessage = result.error?.message ?? result.stderr ?? "";
@@ -503,6 +739,11 @@ async function executeTaskRun(request) {
   const payload = {
     status: result.status,
     threadId: result.threadId,
+    model: modelSelection.model,
+    modelReason: modelSelection.reason,
+    quotaWarning: modelSelection.quotaWarning,
+    durationSeconds: result.durationSeconds,
+    usage: result.usage,
     rawOutput,
     touchedFiles: result.touchedFiles,
     reasoningSummary: result.reasoningSummary
@@ -593,10 +834,11 @@ function buildTaskJob(workspaceRoot, taskMetadata, write) {
   });
 }
 
-function buildTaskRequest({ cwd, model, prompt, write, resumeLast, jobId }) {
+function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, jobId }) {
   return {
     cwd,
     model,
+    effort,
     prompt,
     write,
     resumeLast,
@@ -707,7 +949,7 @@ function enqueueBackgroundTask(cwd, job, request) {
 
 async function handleReviewCommand(argv, config) {
   const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["base", "scope", "model", "cwd"],
+    valueOptions: ["base", "scope", "model", "effort", "cwd"],
     booleanOptions: ["json", "background", "wait"],
     aliasMap: {
       m: "model"
@@ -717,6 +959,8 @@ async function handleReviewCommand(argv, config) {
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
   const focusText = positionals.join(" ").trim();
+  const model = normalizeRequestedModel(options.model);
+  const effort = normalizeEffort(options.effort);
   const target = resolveReviewTarget(cwd, {
     base: options.base,
     scope: options.scope
@@ -739,7 +983,8 @@ async function handleReviewCommand(argv, config) {
         cwd,
         base: options.base,
         scope: options.scope,
-        model: options.model,
+        model,
+        effort,
         focusText,
         reviewName: config.reviewName,
         onProgress: progress
@@ -757,7 +1002,7 @@ async function handleReview(argv) {
 
 async function handleTask(argv) {
   const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["model", "cwd", "prompt-file"],
+    valueOptions: ["model", "effort", "cwd", "prompt-file"],
     booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background"],
     aliasMap: {
       m: "model"
@@ -767,6 +1012,7 @@ async function handleTask(argv) {
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
   const model = normalizeRequestedModel(options.model);
+  const effort = normalizeEffort(options.effort);
   const prompt = readTaskPrompt(cwd, options, positionals);
 
   const resumeLast = Boolean(options["resume-last"] || options.resume);
@@ -788,6 +1034,7 @@ async function handleTask(argv) {
     const request = buildTaskRequest({
       cwd,
       model,
+      effort,
       prompt,
       write,
       resumeLast,
@@ -805,6 +1052,7 @@ async function handleTask(argv) {
       executeTaskRun({
         cwd,
         model,
+        effort,
         prompt,
         write,
         resumeLast,
@@ -826,6 +1074,66 @@ async function handleTransfer(argv) {
     source: options.source
   });
   outputCommandResult(payload, rendered, options.json);
+}
+
+function resolveTakeoverTarget(cwd, reference) {
+  const workspaceRoot = resolveWorkspaceRoot(cwd);
+  const jobs = sortJobsNewestFirst(listJobs(workspaceRoot));
+  if (reference) {
+    const matchedJob = jobs.find((job) => job.id === reference || job.id.startsWith(reference));
+    if (matchedJob?.threadId) {
+      return { conversationId: matchedJob.threadId, jobId: matchedJob.id };
+    }
+    return { conversationId: reference, jobId: null };
+  }
+
+  const visibleJobs = filterJobsForCurrentClaudeSession(jobs);
+  const jobWithThread = visibleJobs.find((job) => job.threadId) ?? jobs.find((job) => job.threadId) ?? null;
+  if (jobWithThread?.threadId) {
+    return { conversationId: jobWithThread.threadId, jobId: jobWithThread.id };
+  }
+  return { conversationId: readLatestConversationId(workspaceRoot), jobId: null };
+}
+
+function handleTakeover(argv) {
+  const { options, positionals } = parseCommandInput(argv, {
+    valueOptions: ["cwd", "max-chars"],
+    booleanOptions: ["json", "full"]
+  });
+
+  const cwd = resolveCommandCwd(options);
+  const reference = positionals[0] ?? "";
+  const { conversationId, jobId } = resolveTakeoverTarget(cwd, reference);
+  const maxChars = options["max-chars"]
+    ? Number(options["max-chars"])
+    : options.full
+      ? 120_000
+      : 40_000;
+  const transcript = conversationId
+    ? readAgyConversationTranscript(conversationId, { maxChars })
+    : {
+        found: false,
+        conversationId: null,
+        transcriptPath: null,
+        turnCount: 0,
+        model: null,
+        touchedFiles: [],
+        artifacts: [],
+        lastError: null,
+        digest: "",
+        truncated: false
+      };
+
+  const payload = {
+    reference: reference || null,
+    jobId,
+    conversationId: conversationId ?? null,
+    transcript
+  };
+  outputCommandResult(payload, renderTakeoverReport(payload), options.json);
+  if (!transcript.found) {
+    process.exitCode = 1;
+  }
 }
 
 async function handleTaskWorker(argv) {
@@ -1025,6 +1333,9 @@ async function main() {
     case "setup":
       await handleSetup(argv);
       break;
+    case "usage":
+      await handleUsage(argv);
+      break;
     case "review":
       await handleReview(argv);
       break;
@@ -1038,6 +1349,9 @@ async function main() {
       break;
     case "transfer":
       await handleTransfer(argv);
+      break;
+    case "takeover":
+      handleTakeover(argv);
       break;
     case "task-worker":
       await handleTaskWorker(argv);

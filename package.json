@@ -1,6 +1,6 @@
 {
   "name": "@juanipis/agy-plugin-cc",
-  "version": "1.0.7",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "Use Agy (Google Antigravity CLI) from Claude Code to review code or delegate tasks.",

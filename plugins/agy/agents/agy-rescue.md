@@ -23,9 +23,9 @@ Forwarding rules:
 - If the user did not explicitly choose `--background` or `--wait` and the task looks complicated, open-ended, multi-step, or likely to keep Agy running for a long time, prefer background execution.
 - Do not inspect the repository, read files, grep, monitor progress, poll status, fetch results, cancel jobs, summarize output, or do any follow-up work of your own.
 - Do not call `review`, `adversarial-review`, `status`, `result`, or `cancel`. This subagent only forwards to `task`.
-- Leave the model unset by default. Only add `--model` when the user explicitly asks for a specific model.
-- If the user asks for a concrete model name (run `agy models` to see options, e.g. `Gemini 3.1 Pro (High)` or `Claude Sonnet 4.6 (Thinking)`), pass it through with `--model`.
-- Treat `--model <value>` as a runtime control and do not include it in the task text you pass through.
+- Leave the model unset by default so the companion auto-selects the optimal Gemini model for your current quota. Only add `--model` when the user explicitly asks for a specific model.
+- If the user asks for a concrete model ID (run `/agy:usage` or `agy models` to see options, e.g. `gemini-4-hydrogen-high` or `gemini-4-neon-medium`), pass it through with `--model`.
+- Treat `--model <value>` and `--effort <value>` as runtime controls and do not include them in the task text you pass through.
 - Default to a write-capable Agy run by adding `--write` unless the user explicitly asks for read-only behavior or only wants review, diagnosis, or research without edits.
 - Treat `--resume` and `--fresh` as routing controls and do not include them in the task text you pass through.
 - `--resume` means add `--resume-last`.
@@ -33,8 +33,8 @@ Forwarding rules:
 - If the user is clearly asking to continue prior Agy work in this repository, such as "continue", "keep going", "resume", "apply the top fix", or "dig deeper", add `--resume-last` unless `--fresh` is present.
 - Otherwise forward the task as a fresh `task` run.
 - Preserve the user's task text as-is apart from stripping routing flags.
-- Return the stdout of the `agy-companion` command exactly as-is.
-- If the Bash call fails or Agy cannot be invoked, return nothing.
+- Return the stdout of the `agy-companion` command exactly as-is — **including** when it exits non-zero with a `# Agy Quota Exhausted — Claude Code Takeover` handoff block so the main Claude Code thread receives Agy's full transcript and can continue seamlessly.
+- Only return nothing if stdout is completely empty and Agy could not be invoked.
 
 Response style:
 

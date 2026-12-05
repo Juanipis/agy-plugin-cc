@@ -200,6 +200,40 @@ function appendReasoningSection(lines, reasoningSummary) {
   }
 }
 
+function formatTelemetryLine(meta = {}) {
+  const parts = [];
+  if (typeof meta.durationSeconds === "number" && Number.isFinite(meta.durationSeconds)) {
+    parts.push(`${meta.durationSeconds.toFixed(1)}s`);
+  }
+  const usage = meta.usage;
+  if (usage && typeof usage === "object") {
+    const total = typeof usage.total_tokens === "number" ? usage.total_tokens : null;
+    const thinking = typeof usage.thinking_tokens === "number" && usage.thinking_tokens > 0 ? usage.thinking_tokens : null;
+    if (total != null) {
+      parts.push(
+        thinking != null
+          ? `${total.toLocaleString("en-US")} tokens (${thinking.toLocaleString("en-US")} thinking)`
+          : `${total.toLocaleString("en-US")} tokens`
+      );
+    }
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+function appendReviewHeaderMeta(lines, meta = {}) {
+  if (meta.model) {
+    const modelNote = meta.modelReason ? `${meta.model} (${meta.modelReason})` : meta.model;
+    lines.push(`Model: ${modelNote}`);
+  }
+  const telemetry = formatTelemetryLine(meta);
+  if (telemetry) {
+    lines.push(`Stats: ${telemetry}`);
+  }
+  if (meta.quotaWarning) {
+    lines.push(`Quota warning: ${meta.quotaWarning}`);
+  }
+}
+
 export function renderSetupReport(report) {
   const lines = [
     "# Agy Setup",
@@ -212,9 +246,19 @@ export function renderSetupReport(report) {
     `- agy: ${report.agy.detail}`,
     `- auth: ${report.auth.detail}`,
     `- session runtime: ${report.sessionRuntime.label}`,
-    `- review gate: ${report.reviewGateEnabled ? "enabled" : "disabled"}`,
-    ""
+    `- review gate: ${report.reviewGateEnabled ? "enabled" : "disabled"}`
   ];
+
+  if (report.geminiModelsCount != null) {
+    lines.push(`- gemini models: ${report.geminiModelsCount} available`);
+  }
+  if (report.usage?.gemini) {
+    const g = report.usage.gemini;
+    const fiveH = g.fiveHour?.remainingPercent != null ? `${g.fiveHour.remainingPercent}%` : "n/a";
+    const weekly = g.weekly?.remainingPercent != null ? `${g.weekly.remainingPercent}%` : "n/a";
+    lines.push(`- gemini quota: 5h ${fiveH} remaining · weekly ${weekly} remaining`);
+  }
+  lines.push("");
 
   if (report.actionsTaken.length > 0) {
     lines.push("Actions taken:");
@@ -229,6 +273,58 @@ export function renderSetupReport(report) {
     for (const step of report.nextSteps) {
       lines.push(`- ${step}`);
     }
+  }
+
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+export function renderUsageReport(report) {
+  const lines = ["# Agy Quota & Models", ""];
+
+  if (!report.usageOk) {
+    lines.push(`Quota: unavailable (${report.usageError || "could not run agy usage"})`, "");
+  } else {
+    lines.push("Quota:");
+    for (const group of report.usage.groups ?? []) {
+      lines.push(`- **${group.name}**`);
+      for (const bucket of group.buckets ?? []) {
+        const pct = bucket.remainingPercent != null ? `${bucket.remainingPercent}%` : "n/a";
+        const reset = bucket.resetTime ? ` (resets ${bucket.resetTime})` : "";
+        const extra = bucket.description ? ` — ${bucket.description}` : "";
+        lines.push(`  - ${bucket.name}: ${pct} remaining${reset}${extra}`);
+      }
+    }
+    lines.push("");
+  }
+
+  if (report.recommendations) {
+    lines.push("Recommended auto-selected Gemini models right now:");
+    for (const [kind, rec] of Object.entries(report.recommendations)) {
+      const modelDisplay = rec.model ? `${rec.model}${rec.label ? ` — ${rec.label}` : ""}` : "(agy default)";
+      lines.push(`- \`${kind}\`: ${modelDisplay} [${rec.reason}]`);
+    }
+    const warning = Object.values(report.recommendations).find((rec) => rec.quotaWarning)?.quotaWarning;
+    if (warning) {
+      lines.push("", `Warning: ${warning}`);
+    }
+    lines.push("");
+  }
+
+  if (Array.isArray(report.models) && report.models.length > 0) {
+    const geminiModels = report.models.filter((m) => m.family === "gemini");
+    const otherModels = report.models.filter((m) => m.family !== "gemini");
+    if (geminiModels.length > 0) {
+      lines.push("Available Gemini models:");
+      for (const model of geminiModels) {
+        lines.push(`- \`${model.id}\` (${model.label})`);
+      }
+      lines.push("");
+    }
+    if (otherModels.length > 0) {
+      lines.push(`Other models (${otherModels.length}): ${otherModels.map((m) => `\`${m.id}\``).join(", ")}`);
+    }
+  } else if (report.modelsError) {
+    lines.push(`Models: unavailable (${report.modelsError})`);
   }
 
   return `${lines.join("\n").trimEnd()}\n`;
@@ -279,11 +375,10 @@ export function renderReviewResult(parsedResult, meta) {
     `# Agy ${meta.reviewLabel}`,
     "",
     `Target: ${meta.targetLabel}`,
-    `Verdict: ${data.verdict}`,
-    "",
-    data.summary,
-    ""
+    `Verdict: ${data.verdict}`
   ];
+  appendReviewHeaderMeta(lines, meta);
+  lines.push("", data.summary, "");
 
   if (findings.length === 0) {
     lines.push("No material findings.");
@@ -317,13 +412,15 @@ export function renderNativeReviewResult(result, meta) {
   const lines = [
     `# Agy ${meta.reviewLabel}`,
     "",
-    `Target: ${meta.targetLabel}`,
-    ""
+    `Target: ${meta.targetLabel}`
   ];
+  appendReviewHeaderMeta(lines, meta);
+  lines.push("");
 
+  const isSuccess = result.status === "completed" || result.status === 0;
   if (stdout) {
     lines.push(stdout);
-  } else if (result.status === 0) {
+  } else if (isSuccess) {
     lines.push("Agy review completed without any stdout output.");
   } else {
     lines.push("Agy review failed.");
@@ -486,6 +583,86 @@ export function renderCancelReport(job) {
     lines.push(`- Summary: ${job.summary}`);
   }
   lines.push("- Check `/agy:status` for the updated queue.");
+
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+function appendTranscriptDetails(lines, transcript) {
+  if (!transcript) {
+    return;
+  }
+  if (transcript.conversationId) {
+    lines.push(`Agy conversation ID: ${transcript.conversationId}`);
+  }
+  if (transcript.model) {
+    lines.push(`Last Agy model: ${transcript.model}`);
+  }
+  if (transcript.transcriptPath) {
+    lines.push(`Full transcript JSONL: ${transcript.transcriptPath}`);
+  }
+  if (Array.isArray(transcript.touchedFiles) && transcript.touchedFiles.length > 0) {
+    lines.push("", "Files touched by Agy:");
+    for (const file of transcript.touchedFiles) {
+      lines.push(`- ${file}`);
+    }
+  }
+  if (Array.isArray(transcript.artifacts) && transcript.artifacts.length > 0) {
+    lines.push("", "Agy artifacts:");
+    for (const artifact of transcript.artifacts) {
+      lines.push(`- ${artifact}`);
+    }
+  }
+  if (transcript.found && transcript.digest) {
+    lines.push("", "## Agy Conversation Transcript", "", transcript.digest);
+  }
+}
+
+export function renderQuotaHandoffReport(handoff) {
+  const lines = [
+    "# Agy Quota Exhausted — Claude Code Takeover",
+    "",
+    `Reason: ${handoff.reason || "Agy quota limit reached."}`
+  ];
+
+  if (handoff.phase) {
+    lines.push(`Stopped during: ${handoff.phase}`);
+  }
+
+  appendTranscriptDetails(lines, handoff.transcript);
+
+  if (!handoff.transcript?.found) {
+    lines.push("", "No prior Agy conversation transcript was found for this run; Claude Code can proceed directly with the user's request.");
+  }
+
+  lines.push(
+    "",
+    "## Next Action for Claude Code",
+    "Agy stopped because Gemini quota is exhausted. Take over and continue this work directly in Claude Code using the full Agy context above (and inspect the transcript JSONL file directly if you need raw tool outputs)."
+  );
+
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+export function renderTakeoverReport(report) {
+  const lines = ["# Agy Takeover — Conversation Context for Claude Code", ""];
+
+  if (!report.transcript?.found) {
+    lines.push(
+      `Could not find an Agy transcript for "${report.reference || "this workspace"}".`,
+      report.transcript?.transcriptPath ? `Checked: ${report.transcript.transcriptPath}` : ""
+    );
+    return `${lines.filter(Boolean).join("\n").trimEnd()}\n`;
+  }
+
+  if (report.jobId) {
+    lines.push(`Source job: ${report.jobId}`);
+  }
+  appendTranscriptDetails(lines, report.transcript);
+  lines.push(
+    "",
+    "## Next Action for Claude Code",
+    "You now have the full Agy conversation context above. Continue the task directly in Claude Code without re-doing work Agy already completed (read the full JSONL transcript path above if you need raw command outputs)."
+  );
 
   return `${lines.join("\n").trimEnd()}\n`;
 }

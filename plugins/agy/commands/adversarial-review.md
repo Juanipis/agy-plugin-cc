@@ -1,6 +1,6 @@
 ---
 description: Run a Agy review that challenges the implementation approach and design choices
-argument-hint: '[--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [focus ...]'
+argument-hint: '[--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [--model <model|auto>] [--effort <low|medium|high|xhigh|max>] [focus ...]'
 disable-model-invocation: true
 allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git:*), AskUserQuestion
 ---
@@ -43,6 +43,7 @@ Argument handling:
 - It supports working-tree review, branch review, and `--base <ref>`.
 - It does not support `--scope staged` or `--scope unstaged`.
 - Unlike `/agy:review`, it can still take extra focus text after the flags.
+- Model selection defaults to quota-aware Gemini auto-selection (`--model auto`, favoring heavier Gemini reasoning tiers when quota allows). Pass `--model <id>` or `--effort <low|medium|high|xhigh|max>` to override.
 
 Foreground flow:
 - Run:
